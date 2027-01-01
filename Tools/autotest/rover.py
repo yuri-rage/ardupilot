@@ -1502,6 +1502,84 @@ class AutoTestRover(vehicle_test_suite.TestSuite):
 
         self.context_pop()
 
+    def WPArcsLimitChanges(self):
+        '''Test arc waypoints when the speed or lateral acceleration limits change'''
+        self.arc_test_begin()
+
+        # a 540 degree arc passes its exit point once before finishing, so
+        # the vehicle's position alone does not show how much is left
+        p1 = (30, 0)
+        p2 = (30, 20)
+        theta_deg = 540
+        # (description, delay after the arc starts before the speed is reduced, new speed).
+        # Half of the first turn takes about 10 seconds.  The mission
+        # changes the speed so that the timing does not depend on how
+        # quickly this script reacts
+        for (name, delay_s, new_speed_ms) in (
+                ("just after entering the arc", 1, 1.0),
+                ("just after entering the arc", 1, 0.3),
+                ("with about one turn remaining", 10, 1.0),
+                ("with about one turn remaining", 10, 0.3)):
+            self.start_subtest("Speed reduced to %.1fm/s on a 540 degree arc %s" % (new_speed_ms, name))
+            self.set_parameter("WP_SPEED", 3)
+            # the first waypoint lines the vehicle up with the start of the arc
+            items = [
+                (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, p1[0] - 20, p1[1], 0),
+                (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, p1[0], p1[1], 0),
+            ]
+            # items before the arc start at the same time as it does
+            items.append(self.create_MISSION_ITEM_INT(
+                mavutil.mavlink.MAV_CMD_CONDITION_DELAY, p1=delay_s))
+            items.append(self.create_MISSION_ITEM_INT(
+                mavutil.mavlink.MAV_CMD_DO_CHANGE_SPEED, p1=0, p2=new_speed_ms, p3=-1, p4=0))
+            items.append((mavutil.mavlink.MAV_CMD_NAV_ARC_WAYPOINT, p2[0], p2[1], 0, {"p1": theta_deg}))
+            seq = len(items)
+            self.context_clear_collection('STATUSTEXT')
+            self.start_driving_arc_mission(items)
+            self.wait_statustext("Mission Complete", timeout=500, check_context=True)
+            self.disarm_vehicle()
+            samples = self._arc_samples
+            self.check_arc_deviation(samples, seq, p1, p2, theta_deg, max_dev_m=1.5)
+            self.check_arc_swept_angle(samples, seq, p1, p2, theta_deg, min_fraction=0.95)
+            # the vehicle must be at full speed before the change and at the new speed after it
+            arc_samples = [s for s in samples if s[1] == seq]
+            change_time_s = arc_samples[0][0] + delay_s
+            before_ms = [s[5] for s in samples if s[0] < change_time_s]
+            after_ms = [s[5] for s in arc_samples if s[0] > change_time_s + 7]
+            if max(before_ms) < 2.5:
+                raise NotAchievedException("Speed was reduced too early (max %.2fm/s)" % max(before_ms))
+            if len(after_ms) < 5 or max(after_ms) > new_speed_ms + 0.3:
+                raise NotAchievedException("Reduced speed was not applied on the arc")
+
+        self.start_subtest("Reduced lateral limit applies to an arc that is already the next leg")
+        self.set_parameters({
+            "WP_SPEED": 4,
+            "WP_ACCEL": 4,
+            "ATC_ACCEL_MAX": 4,
+            "ATC_DECEL_MAX": 4,
+            "ATC_TURN_MAX_G": 0.6,
+        })
+        # the limit must be changed while the vehicle is still on the
+        # first leg, so make that long and run slowly until it is done
+        self.context_clear_collection('STATUSTEXT')
+        self.start_driving_arc_mission([
+            (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 80, 0, 0),
+            (mavutil.mavlink.MAV_CMD_NAV_ARC_WAYPOINT, 80, 16, 0, {"p1": 180}),
+            (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 60, 16, 0),
+        ], slow_sim=True)
+        self.wait_groundspeed(1, 10, timeout=30)
+        turn_max_g = 0.1
+        self.set_parameter("ATC_TURN_MAX_G", turn_max_g)
+        self.assert_current_waypoint(1)
+        self.context_set_speedup(self.arc_speedup)
+        self.wait_statustext("Mission Complete", timeout=120, check_context=True)
+        self.disarm_vehicle()
+        # the vehicle must slow before the arc: if the new limit is not
+        # applied it enters at full speed and only then slows down
+        self.check_arc_speed_limit(self._arc_samples, 2, 8.0, turn_max_g)
+
+        self.context_pop()
+
     def WPArcsSkid(self):
         '''Test arc waypoints with skid steering'''
         self.arc_test_begin(model="rover-skid")
@@ -10174,6 +10252,7 @@ return update()
             self.DriveMission,
             self.WPArcs,
             self.WPArcsMission,
+            self.WPArcsLimitChanges,
             self.WPArcsSkid,
             # self.DriveBrake,  # disabled due to frequent failures
             self.MAV_CMD_DO_SEND_BANNER,
