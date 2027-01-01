@@ -534,6 +534,13 @@ class AutoTestRover(vehicle_test_suite.TestSuite):
 
     def arc_sample_hook(self, mav, m):
         t = m.get_type()
+        if t == "STATUSTEXT" and m.text.startswith("Mission Complete"):
+            self._arc_state["complete"] = True
+        if self._arc_state["complete"]:
+            # the last item stays current while the vehicle is stopped at
+            # the end, for a time that depends on how quickly the test
+            # disarms it.  That is not part of the path being checked
+            return
         if t == "MISSION_CURRENT":
             self._arc_state["seq"] = m.seq
         elif t == "NAV_CONTROLLER_OUTPUT":
@@ -553,17 +560,33 @@ class AutoTestRover(vehicle_test_suite.TestSuite):
 
     def reset_arc_samples(self):
         self._arc_samples = []
-        self._arc_state = {"seq": -1, "xtrack": None, "speed": 0.0}
+        self._arc_state = {"seq": -1, "xtrack": None, "speed": 0.0, "complete": False}
 
-    def start_driving_arc_mission(self, items):
-        '''upload items as offsets from the fixed arc origin and drive them'''
+    def start_driving_arc_mission(self, items, slow_sim=False):
+        '''upload items as offsets from the fixed arc origin and drive them,
+        collecting position samples from before the vehicle moves.  Set
+        slow_sim if the test must act while the vehicle is driving'''
+        # the vehicle keeps going while the test reacts to it.  At the
+        # default speedup even a 50ms delay on a busy machine is several
+        # seconds of simulated time, enough to miss an arc or for the
+        # mission upload to time out, so do those steps slowly
+        self.context_set_speedup(10)
         self.change_mode("HOLD")
         self.upload_simple_relloc_mission(self._arc_origin_loc, items)
         self.set_current_waypoint(0, check_afterwards=False)
         self.change_mode('AUTO')
         self.wait_ready_to_arm()
+        if not slow_sim:
+            self.context_set_speedup(self.arc_speedup)
+        self.reset_arc_samples()
         self.arm_vehicle()
         self.send_cmd(mavutil.mavlink.MAV_CMD_MISSION_START)
+
+    def arc_stop_vehicle(self):
+        '''stop the vehicle part way through a mission started with slow_sim'''
+        self.change_mode("HOLD")
+        self.wait_groundspeed(0, 0.5, timeout=30)
+        self.context_set_speedup(self.arc_speedup)
 
     def run_arc_mission(self, items, timeout=400):
         '''upload and drive a mission, returning position samples tagged by mission item'''
@@ -573,7 +596,6 @@ class AutoTestRover(vehicle_test_suite.TestSuite):
         self.context_collect('STATUSTEXT')
         self.context_clear_collection('STATUSTEXT')
         self.start_driving_arc_mission(items)
-        self.reset_arc_samples()
         self.wait_waypoint(1, len(items), max_dist_to_final_wp_m=5, timeout=timeout)
         self.wait_statustext("Mission Complete", timeout=60, check_context=True)
         self.disarm_vehicle()
@@ -710,7 +732,9 @@ class AutoTestRover(vehicle_test_suite.TestSuite):
         arc_samples = [s for s in samples if s[1] == seq]
         if len(arc_samples) < 5:
             raise NotAchievedException("Too few samples on arc (seq %u)" % seq)
-        speeds_ms = [s[5] for s in arc_samples if s[0] - arc_samples[0][0] > 1.0]
+        # include the start of the arc: if the limit is not applied the
+        # vehicle can enter too fast and then slow down
+        speeds_ms = [s[5] for s in arc_samples]
         speed_limit_ms = math.sqrt(turn_max_g * 9.81 * radius_m) * 1.2
         self.progress("Arc seq %u: max speed %.2f m/s (limit %.2f m/s from ATC_TURN_MAX_G %.2f at radius %.1f m)" %
                       (seq, max(speeds_ms), speed_limit_ms, turn_max_g, radius_m))
@@ -724,6 +748,7 @@ class AutoTestRover(vehicle_test_suite.TestSuite):
         self.context_push()
         self.reset_arc_samples()
         self._arc_origin_loc = None
+        self.arc_speedup = self.speedup
         self.install_message_hook_context(self.arc_sample_hook)
         self.context_collect('STATUSTEXT')
         if model is not None:
@@ -930,8 +955,7 @@ class AutoTestRover(vehicle_test_suite.TestSuite):
             (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 30, 0, 0),
             (mavutil.mavlink.MAV_CMD_NAV_ARC_WAYPOINT, 30, 8, 0, {"p1": 180}),
             (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 0, 8, 0),
-        ])
-        self.reset_arc_samples()
+        ], slow_sim=True)
         self.wait_current_waypoint(2, timeout=120)
         tstart = self.get_sim_time()
         while self.get_sim_time() - tstart < 120:
@@ -942,8 +966,7 @@ class AutoTestRover(vehicle_test_suite.TestSuite):
             self.delay_sim_time(0.5, reason="waiting to get partway around the arc")
         else:
             raise NotAchievedException("Vehicle did not get partway around the arc")
-        self.change_mode("HOLD")
-        self.wait_groundspeed(0, 0.5, timeout=30)
+        self.arc_stop_vehicle()
         stop_loc = self.get_location()
         stop_ne = self.arc_ne_from_latlon(stop_loc.lat, stop_loc.lng)
         (remaining_deg, stop_offset_m) = self.arc_remaining_deg((30, 0), (30, 8), 180, stop_ne)
@@ -983,8 +1006,7 @@ class AutoTestRover(vehicle_test_suite.TestSuite):
             (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 30, 0, 0),
             (mavutil.mavlink.MAV_CMD_NAV_ARC_WAYPOINT, 30, 8, 0, {"p1": 180}),
             (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 0, 8, 0),
-        ])
-        self.reset_arc_samples()
+        ], slow_sim=True)
         self.wait_current_waypoint(2, timeout=120)
         # run the arc itself slowly: the stop is staged by polling
         # the position, and at this speed even a several-second
@@ -999,8 +1021,7 @@ class AutoTestRover(vehicle_test_suite.TestSuite):
             self.delay_sim_time(0.2, reason="waiting to get near the arc exit")
         else:
             raise NotAchievedException("Vehicle did not get near the arc exit")
-        self.change_mode("HOLD")
-        self.wait_groundspeed(0, 0.5, timeout=30)
+        self.arc_stop_vehicle()
         stop_loc = self.get_location()
         stop_ne = self.arc_ne_from_latlon(stop_loc.lat, stop_loc.lng)
         (remaining_deg, stop_offset_m) = self.arc_remaining_deg((30, 0), (30, 8), 180, stop_ne)
@@ -1043,8 +1064,7 @@ class AutoTestRover(vehicle_test_suite.TestSuite):
             (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 30, 0, 0),
             (mavutil.mavlink.MAV_CMD_NAV_ARC_WAYPOINT, 30, 8, 0, {"p1": 180}),
             (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 0, 8, 0),
-        ])
-        self.reset_arc_samples()
+        ], slow_sim=True)
         self.wait_current_waypoint(3, timeout=120)
         tstart = self.get_sim_time()
         while self.get_sim_time() - tstart < 120:
@@ -1055,8 +1075,7 @@ class AutoTestRover(vehicle_test_suite.TestSuite):
             self.delay_sim_time(0.2, reason="waiting to enter the arc")
         else:
             raise NotAchievedException("Vehicle did not enter the arc")
-        self.change_mode("HOLD")
-        self.wait_groundspeed(0, 0.5, timeout=30)
+        self.arc_stop_vehicle()
         stop_loc = self.get_location()
         stop_ne = self.arc_ne_from_latlon(stop_loc.lat, stop_loc.lng)
         (remaining_deg, stop_offset_m) = self.arc_remaining_deg((30, 0), (30, 8), 180, stop_ne)
@@ -1100,8 +1119,7 @@ class AutoTestRover(vehicle_test_suite.TestSuite):
             speed_item,
             (mavutil.mavlink.MAV_CMD_NAV_ARC_WAYPOINT, 30, 8, 0, {"p1": 180}),
             (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 0, 8, 0),
-        ])
-        self.reset_arc_samples()
+        ], slow_sim=True)
         self.wait_current_waypoint(3, timeout=120)
         tstart = self.get_sim_time()
         while self.get_sim_time() - tstart < 120:
@@ -1112,8 +1130,7 @@ class AutoTestRover(vehicle_test_suite.TestSuite):
             self.delay_sim_time(0.5, reason="waiting to get partway around the arc")
         else:
             raise NotAchievedException("Vehicle did not get partway around the arc")
-        self.change_mode("HOLD")
-        self.wait_groundspeed(0, 0.5, timeout=30)
+        self.arc_stop_vehicle()
         stop_loc = self.get_location()
         stop_ne = self.arc_ne_from_latlon(stop_loc.lat, stop_loc.lng)
         (remaining_deg, stop_offset_m) = self.arc_remaining_deg((30, 0), (30, 8), 180, stop_ne)
@@ -1160,8 +1177,7 @@ class AutoTestRover(vehicle_test_suite.TestSuite):
             condition_item,
             (mavutil.mavlink.MAV_CMD_NAV_ARC_WAYPOINT, 30, 8, 0, {"p1": 180}),
             (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 0, 8, 0),
-        ])
-        self.reset_arc_samples()
+        ], slow_sim=True)
         self.wait_current_waypoint(3, timeout=120)
         tstart = self.get_sim_time()
         while self.get_sim_time() - tstart < 120:
@@ -1172,8 +1188,7 @@ class AutoTestRover(vehicle_test_suite.TestSuite):
             self.delay_sim_time(0.5, reason="waiting to get partway around the arc")
         else:
             raise NotAchievedException("Vehicle did not get partway around the arc")
-        self.change_mode("HOLD")
-        self.wait_groundspeed(0, 0.5, timeout=30)
+        self.arc_stop_vehicle()
         stop_loc = self.get_location()
         stop_ne = self.arc_ne_from_latlon(stop_loc.lat, stop_loc.lng)
         (remaining_deg, stop_offset_m) = self.arc_remaining_deg((30, 0), (30, 8), 180, stop_ne)
@@ -1208,8 +1223,7 @@ class AutoTestRover(vehicle_test_suite.TestSuite):
         self.start_driving_arc_mission([
             (mavutil.mavlink.MAV_CMD_NAV_ARC_WAYPOINT, 30, 8, 0, {"p1": 180}),
             (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 0, 8, 0),
-        ])
-        self.reset_arc_samples()
+        ], slow_sim=True)
         self.wait_current_waypoint(1, timeout=120)
         # the arc's origin is the vehicle's position as the item starts;
         # stage the stop well into the arc (over 60 degrees swept), so
@@ -1227,8 +1241,7 @@ class AutoTestRover(vehicle_test_suite.TestSuite):
             self.delay_sim_time(0.2, reason="waiting to get partway around the arc")
         else:
             raise NotAchievedException("Vehicle did not get partway around the arc")
-        self.change_mode("HOLD")
-        self.wait_groundspeed(0, 0.5, timeout=30)
+        self.arc_stop_vehicle()
         stop_loc = self.get_location()
         stop_ne = self.arc_ne_from_latlon(stop_loc.lat, stop_loc.lng)
         (remaining_deg, stop_offset_m) = self.arc_remaining_deg(start_ne, (30, 8), 180, stop_ne)
@@ -1390,8 +1403,7 @@ class AutoTestRover(vehicle_test_suite.TestSuite):
             (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 30, 0, 0),
             (mavutil.mavlink.MAV_CMD_NAV_ARC_WAYPOINT, 30, 8, 0, {"p1": 180}),
             (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 0, 8, 0),
-        ])
-        self.reset_arc_samples()
+        ], slow_sim=True)
         self.wait_current_waypoint(2, timeout=120)
         # run the arc slowly while staging the stop: the stop is
         # staged by polling the position, and at full speed a
@@ -1407,8 +1419,7 @@ class AutoTestRover(vehicle_test_suite.TestSuite):
             self.delay_sim_time(0.5, reason="waiting to get partway around the arc")
         else:
             raise NotAchievedException("Vehicle did not get partway around the arc")
-        self.change_mode("HOLD")
-        self.wait_groundspeed(0, 0.5, timeout=30)
+        self.arc_stop_vehicle()
         self.set_parameter("WP_SPEED", 2)
         arc_stop_loc = self.get_location()
         arc_stop_ne = self.arc_ne_from_latlon(arc_stop_loc.lat, arc_stop_loc.lng)
