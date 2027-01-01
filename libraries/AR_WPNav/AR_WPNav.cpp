@@ -941,7 +941,7 @@ void AR_WPNav::update_limits()
                                          _pos_control.get_speed_max(),
                                          _pos_control.get_accel_max(),
                                          _pos_control.get_accel_max(),
-                                         _pos_control.get_accel_max(),
+                                         _pos_control.get_lat_accel_max(),
                                          AR_WPNAV_SNAP_MAX,
                                          _pos_control.get_jerk_max())) {
             _scurve_next_leg.set_speed_max(_pos_control.get_speed_max(), _pos_control.get_speed_max(), _pos_control.get_speed_max());
