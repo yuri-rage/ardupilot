@@ -149,13 +149,17 @@ protected:
     // as get_remaining_arc_angle_rad but measured from an arbitrary
     // location instead of the vehicle's stopping point.  Returns
     // false if the remaining angle cannot be determined or the
-    // location is no longer on the arc
-    bool get_remaining_arc_angle_rad_from(const Location& origin, const Location& dest, float arc_rad, const Location& from_loc, float& remaining_rad) const;
+    // location is no longer on the arc.  swept_est_rad is an estimate of
+    // the angle already swept, used to count whole turns (negative if unknown)
+    bool get_remaining_arc_angle_rad_from(const Location& origin, const Location& dest, float arc_rad, const Location& from_loc, float& remaining_rad, float swept_est_rad = -1.0f) const;
 
-    // re-plan the current leg as an arc from the vehicle's current
-    // location to the destination, sweeping the part of the original
-    // arc that remains.  Returns false if the remaining angle cannot
-    // be determined
+    // position (in meters relative to the arc's origin) of the point swept_rad
+    // around an arc.  swept_rad is unsigned, in the direction of arc_rad
+    Vector2f arc_point_from_origin(const Vector2f& center_NE, float arc_rad, float swept_rad) const;
+
+    // re-plan the rest of the current arc leg from the point on the arc
+    // closest to the vehicle.  Returns false if the remaining angle
+    // cannot be determined
     bool replan_arc_this_leg();
 
     // bearing in centidegrees of the arc's tangent at its start
@@ -202,6 +206,7 @@ protected:
     bool _fast_waypoint;            // true if vehicle will stop at the next waypoint
     bool _pivot_at_next_wp;         // true if vehicle should pivot at next waypoint
     float _arc_rad;                 // arc angle (in radians) of the current leg, zero for straight legs
+    float _arc_start_rad;           // angle (in radians, unsigned) around the current arc at which _scurve_this_leg starts, non-zero if re-planned part way round
     float _next_arc_rad;            // arc angle (in radians) of the next leg, zero for straight legs
     bool _overspeed_enabled;        // if true scurve's position target will speedup to catch vehicles travelling faster than WP_SPEED
     float _track_scalar_dt;         // time scaler to ensure scurve target doesn't get too far ahead of vehicle

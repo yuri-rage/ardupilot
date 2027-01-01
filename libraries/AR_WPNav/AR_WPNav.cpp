@@ -122,6 +122,7 @@ void AR_WPNav::init(float speed_max)
     _reached_destination = false;
     _fast_waypoint = false;
     _arc_rad = 0.0f;
+    _arc_start_rad = 0.0f;
     _next_arc_rad = 0.0f;
 
     // ensure pivot turns are deactivated
@@ -227,6 +228,7 @@ bool AR_WPNav::set_desired_location(const Location& destination, Location next_d
 
     const bool shift_next_leg = _fast_waypoint && !_scurve_next_leg.finished();
     _arc_rad = shift_next_leg ? _next_arc_rad : arc_rad;
+    _arc_start_rad = 0.0f;
 
     update_distance_and_bearing_to_destination();
 
@@ -374,6 +376,7 @@ bool AR_WPNav::set_desired_location_expect_fast_update(const Location &destinati
     _orig_and_dest_valid = true;
     _reached_destination = false;
     _arc_rad = 0.0f;
+    _arc_start_rad = 0.0f;
     _next_arc_rad = 0.0f;
 
     update_distance_and_bearing_to_destination();
@@ -456,6 +459,13 @@ void AR_WPNav::advance_wp_target_along_track(const Location &current_loc, float 
         track_scaler_tc = _pos_control.get_accel_max() / _pos_control.get_jerk_max();
     }
     _track_scalar_dt += (track_scaler_dt - _track_scalar_dt) * (dt / track_scaler_tc);
+
+    // an arc that was re-planned part way round starts from that point rather than from the origin
+    Vector2f center_NE;
+    float radius_m;
+    if (is_positive(_arc_start_rad) && calc_arc_geometry(_origin, _destination, _arc_rad, center_NE, radius_m)) {
+        origin_NE += arc_point_from_origin(center_NE, _arc_rad, _arc_start_rad);
+    }
 
     // target position, velocity and acceleration from straight line or spline calculators
     Vector3p target_pos_3d{origin_NE.x, origin_NE.y, 0.0f};
@@ -645,12 +655,13 @@ float AR_WPNav::get_remaining_arc_angle_rad(const Location& origin, const Locati
 // as get_remaining_arc_angle_rad but measured from an arbitrary
 // location instead of the vehicle's stopping point.  Returns false
 // if the remaining angle cannot be determined or the location is no
-// longer on the arc
-bool AR_WPNav::get_remaining_arc_angle_rad_from(const Location& origin, const Location& dest, float arc_rad, const Location& from_loc, float& remaining_rad) const
+// longer on the arc.  swept_est_rad is an estimate of the angle
+// already swept, used to count whole turns (negative if unknown)
+bool AR_WPNav::get_remaining_arc_angle_rad_from(const Location& origin, const Location& dest, float arc_rad, const Location& from_loc, float& remaining_rad, float swept_est_rad) const
 {
     const float arc_abs_rad = fabsf(arc_rad);
     // whole turns cannot be recovered from the position alone
-    if (arc_abs_rad > 2.0f * M_PI) {
+    if (is_negative(swept_est_rad) && arc_abs_rad > 2.0f * M_PI) {
         return false;
     }
 
@@ -677,6 +688,12 @@ bool AR_WPNav::get_remaining_arc_angle_rad_from(const Location& origin, const Lo
     // the direction of the turn, in [0, 2pi)
     const float turn_dir = is_negative(arc_rad) ? -1.0f : 1.0f; // -1 for CCW, 1 for CW
     float swept_rad = turn_dir * atan2f(origin_from_center % veh_from_center, origin_from_center * veh_from_center);
+    if (!is_negative(swept_est_rad)) {
+        // of the angles that match the point's position, use the one closest to the estimate
+        swept_rad = constrain_float(swept_est_rad + wrap_PI(swept_rad - swept_est_rad), 0.0f, arc_abs_rad);
+        remaining_rad = turn_dir * (arc_abs_rad - swept_rad);
+        return true;
+    }
     if (is_negative(swept_rad)) {
         swept_rad += 2.0f * M_PI;
     }
@@ -697,11 +714,23 @@ bool AR_WPNav::get_remaining_arc_angle_rad_from(const Location& origin, const Lo
     return true;
 }
 
-// re-plan the current leg as an arc from the vehicle's current
-// location to the destination, sweeping the part of the original
-// arc that remains.  Used when the limits change mid-arc: re-timing
-// the existing track leaves the target far behind the vehicle,
-// which then cuts across the inside of the arc
+// position (in meters relative to the arc's origin) of the point swept_rad
+// around an arc.  swept_rad is unsigned, in the direction of arc_rad
+Vector2f AR_WPNav::arc_point_from_origin(const Vector2f& center_NE, float arc_rad, float swept_rad) const
+{
+    Vector2f point_from_center = -center_NE;
+    point_from_center.rotate(is_negative(arc_rad) ? -swept_rad : swept_rad);
+    return center_NE + point_from_center;
+}
+
+// re-plan the rest of the current arc leg from the point on the arc
+// closest to the vehicle.  Used when the limits change mid-arc:
+// re-timing the existing track leaves the target far behind the
+// vehicle, which then cuts across the inside of the arc.
+// _origin and _arc_rad are left unchanged so that the vehicle stays on
+// the commanded circle.  Fitting a new circle through the vehicle's
+// position would move the centre, by a large distance if close to a
+// whole number of turns remain.
 // returns false if the remaining angle cannot be determined, the
 // next leg has already started or too little of the arc is left,
 // in which case the caller falls back to re-timing the existing
@@ -711,8 +740,9 @@ bool AR_WPNav::replan_arc_this_leg()
     // once the next leg has started blending into this leg its
     // progress is already part of the target; replacing this leg
     // would keep that progress and end the new leg early, away
-    // from the destination
-    if (_scurve_next_leg.has_started()) {
+    // from the destination.  A finished leg must not be restarted
+    // while waiting for the vehicle to reach the destination
+    if (_scurve_this_leg.finished() || _scurve_next_leg.has_started()) {
         return false;
     }
 
@@ -721,9 +751,13 @@ bool AR_WPNav::replan_arc_this_leg()
         return false;
     }
 
+    // the target's progress around the arc shows which turn the vehicle is on
+    const float target_swept_rad = _arc_start_rad + _scurve_this_leg.get_arc_angle_covered_rad();
+    Vector2f center_NE;
+    float radius_m;
     float remaining_rad;
-    if (!get_remaining_arc_angle_rad_from(_origin, _destination, _arc_rad, current_loc, remaining_rad) ||
-        is_zero(remaining_rad)) {
+    if (!calc_arc_geometry(_origin, _destination, _arc_rad, center_NE, radius_m) ||
+        !get_remaining_arc_angle_rad_from(_origin, _destination, _arc_rad, current_loc, remaining_rad, target_swept_rad)) {
         return false;
     }
 
@@ -732,10 +766,7 @@ bool AR_WPNav::replan_arc_this_leg()
 
     // too little track remains to be worth re-planning once the
     // vehicle is within braking distance of the destination
-    Vector2f center_NE;
-    float radius_m;
-    if (have_speed && is_positive(get_accel_max()) &&
-        calc_arc_geometry(_origin, _destination, _arc_rad, center_NE, radius_m)) {
+    if (have_speed && is_positive(get_accel_max())) {
         const float remaining_track_m = fabsf(remaining_rad) * radius_m;
         const float brake_dist_m = sq(forward_speed) / (2.0f * get_accel_max());
         if (remaining_track_m < brake_dist_m) {
@@ -743,32 +774,37 @@ bool AR_WPNav::replan_arc_this_leg()
         }
     }
 
-    // convert current location and destination to offsets from EKF origin
-    Vector2f current_NE;
-    Vector2f destination_NE;
-    if (!current_loc.get_vector_xy_from_origin_NE_cm(current_NE) ||
-        !_destination.get_vector_xy_from_origin_NE_cm(destination_NE)) {
-        INTERNAL_ERROR(AP_InternalError::error_t::flow_of_control);
+    // the new track starts at the reduced speed but the vehicle must brake to it, so start the track
+    // ahead of the vehicle by the distance the vehicle gains on the target while braking.  This is
+    // always less than the braking distance checked above
+    if (have_speed && is_positive(get_accel_max())) {
+        const float track_speed_max = MIN(_pos_control.get_speed_max(), safe_sqrt(_pos_control.get_lat_accel_max() * radius_m));
+        const float speed_excess = MAX(fabsf(forward_speed) - track_speed_max, 0.0f);
+        const float lead_rad = sq(speed_excess) / (2.0f * get_accel_max() * radius_m);
+        remaining_rad -= is_negative(remaining_rad) ? -lead_rad : lead_rad;
+    }
+
+    // SCurve does not support arcs of less than one degree
+    if (fabsf(remaining_rad) < radians(1.0f)) {
         return false;
     }
-    current_NE *= 0.01f;
-    destination_NE *= 0.01f;
 
-    _origin = current_loc;
-    _arc_rad = remaining_rad;
-    _scurve_this_leg.calculate_track(Vector3p{current_NE.x, current_NE.y, 0.0f},              // origin
-                                     Vector3p{destination_NE.x, destination_NE.y, 0.0f},    // destination
-                                     _arc_rad,                                      // arc angle (0 for straight track)
-                                     _pos_control.get_speed_max(),
-                                     _pos_control.get_speed_max(),  // speed up (not used)
-                                     _pos_control.get_speed_max(),  // speed down (not used)
-                                     _pos_control.get_accel_max(),  // forward back acceleration
-                                     _pos_control.get_accel_max(),  // vertical accel (not used)
-                                     _pos_control.get_lat_accel_max(),  // corner acceleration
-                                     AR_WPNAV_SNAP_MAX,             // snap
-                                     _pos_control.get_jerk_max());
+    _arc_start_rad = fabsf(_arc_rad) - fabsf(remaining_rad);
+    const Vector2f start_NE = arc_point_from_origin(center_NE, _arc_rad, _arc_start_rad);
+    _scurve_this_leg.calculate_circle_track(Vector3p{start_NE.x, start_NE.y, 0.0f},        // start of track, relative to _origin
+                                            center_NE,                     // circle centre, relative to _origin
+                                            remaining_rad,                 // angle left to sweep
+                                            0.0f,                          // climb (not used)
+                                            _pos_control.get_speed_max(),
+                                            _pos_control.get_speed_max(),  // speed up (not used)
+                                            _pos_control.get_speed_max(),  // speed down (not used)
+                                            _pos_control.get_accel_max(),  // forward back acceleration
+                                            _pos_control.get_accel_max(),  // vertical accel (not used)
+                                            _pos_control.get_lat_accel_max(),  // corner acceleration
+                                            AR_WPNAV_SNAP_MAX,             // snap
+                                            _pos_control.get_jerk_max());
 
-    // the new leg starts at the vehicle, so the previous leg has no
+    // the new track starts on this leg, so the previous leg has no
     // remaining track to blend into it
     _scurve_prev_leg.init();
 
